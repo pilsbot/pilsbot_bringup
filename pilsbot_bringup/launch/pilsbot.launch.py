@@ -59,22 +59,22 @@ def foxglove_bridge_setup(context):
     return actions
 
 
-def devices_setup(context, gnss, lighting):
-    """GNSS and lighting talk to devices that only the robot has."""
+def devices_setup(context, gnss, imu, lighting):
+    """GNSS, IMU and lighting talk to devices that only the robot has."""
     hardware = LaunchConfiguration('hardware').perform(context)
     if hardware == 'real':
-        return [gnss, lighting]
-    # The simulation has no GNSS receiver and no head MCU (lighting would also
-    # fail to open its serial port).
-    return [LogInfo(msg=f'hardware:={hardware}: GNSS and lighting are not '
+        return [gnss, imu, lighting]
+    # The simulation has no GNSS receiver, no BNO085 and no head MCU (lighting
+    # would also fail to open its serial port).
+    return [LogInfo(msg=f'hardware:={hardware}: GNSS, IMU and lighting are not '
                         'started (no devices in the simulation).')]
 
 
 def generate_launch_description():
-    # Stack container (ADR 0003): driver, teleop, GNSS, lighting, foxglove_bridge.
-    # The cameras run in the camera container: camera.launch.py.
-    # hardware:=gazebo (pilsbot_simulation) starts the same stack without GNSS
-    # and lighting; the controller manager then runs inside Gazebo.
+    # Stack container (ADR 0003): driver, teleop, GNSS, IMU, lighting,
+    # foxglove_bridge. The cameras run in the camera container: camera.launch.py.
+    # hardware:=gazebo (pilsbot_simulation) starts the same stack without GNSS,
+    # IMU and lighting; the controller manager then runs inside Gazebo.
     withLights = LaunchConfiguration('withLights', default='true')
     robot_profile = LaunchConfiguration('robot_profile', default='pilsbot')
     foxglove = LaunchConfiguration('foxglove', default='true')
@@ -103,7 +103,7 @@ def generate_launch_description():
     declare_hardware_cmd = DeclareLaunchArgument(
         'hardware', default_value='real', choices=['real', 'gazebo'],
         description='real: the robot\'s devices. gazebo: the simulation '
-                    '(pilsbot_simulation); no GNSS and no lighting.')
+                    '(pilsbot_simulation); no GNSS, IMU and lighting.')
 
     declare_use_sim_time_cmd = DeclareLaunchArgument(
         'use_sim_time', default_value='false', choices=['true', 'false'],
@@ -142,6 +142,23 @@ def generate_launch_description():
             [FindPackageShare('pilsbot_gnss_receiver'), 'launch/ublox-receiver.launch.py'])]),
     )
 
+    # BNO085 on I2C (fork pilsbot/bno08x_ros2_driver). Its own
+    # bno085_i2c.launch.py cannot take another parameter file, so the node is
+    # started here with config/bno085.yaml. The driver publishes /imu.
+    imu_driver = Node(
+        package='bno08x_driver',
+        executable='bno08x_driver',
+        name='bno08x_driver',
+        output='screen',
+        parameters=[PathJoinSubstitution(
+            [FindPackageShare('pilsbot_bringup'), 'config', 'bno085.yaml'])],
+        remappings=[('/imu', '/imu/data')],
+        # Like the GNSS driver: restarted after 5 s if it exits, e.g. when it
+        # cannot open the I2C device at start-up (it throws then).
+        respawn=True,
+        respawn_delay=5.0,
+    )
+
     included_pilsbot_lighting = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([PathJoinSubstitution(
             [FindPackageShare('pilsbot_indicators'), 'launch/stvo.launch.py'])]),
@@ -150,7 +167,8 @@ def generate_launch_description():
     )
 
     devices = OpaqueFunction(
-        function=devices_setup, args=[included_pilsbot_gnss, included_pilsbot_lighting])
+        function=devices_setup,
+        args=[included_pilsbot_gnss, imu_driver, included_pilsbot_lighting])
 
     foxglove_bridge = OpaqueFunction(
         function=foxglove_bridge_setup, condition=IfCondition(foxglove))
