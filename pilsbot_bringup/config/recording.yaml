@@ -54,6 +54,11 @@ groups:
     # Only published while pilsbot_navigation's localization.launch.py runs:
     # navsat_transform_node's filtered position (both backends) and the EKF's
     # pose in map (backend:=ekf only). Its map -> odom is in /tf (robot_state).
+    # A replay that runs its own localisation (pilsbot_navigation#10) must not
+    # play these topics or the bag's map -> odom transforms back, or there are
+    # two publishers of each (only one map -> odom is allowed, spec
+    # pilsbot_vscode_ws#41): leave this group out of the playback and drop
+    # map -> odom from the bag's /tf (the rest of /tf is still needed).
     - /gps/filtered
     - /odometry/global
 
