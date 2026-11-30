@@ -14,7 +14,10 @@ gamepad dead-man.
 
 - 3D: URDF from `/robot_description`, TF, and `/odom`, following `base_footprint`.
 - Image: OAK colour JPEG (`/camera/color/image_raw/compressed`).
-- Map: GNSS `/fix`.
+- Map: the raw GNSS fix `/fix` (orange) and the filtered position
+  `/gps/filtered` (blue, from `navsat_transform_node` while
+  pilsbot_navigation's `localization.launch.py` runs) side by side. It
+  follows `/fix`, which also exists without localisation.
 - Plots read `/studio_script/pilsbot_signals`, made by the user script
   `pilsbot_signals` (source: `pilsbot_signals.ts`). It looks values up by
   name because the joint and interface order in `/joint_states` and

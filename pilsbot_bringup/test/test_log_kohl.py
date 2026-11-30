@@ -42,6 +42,27 @@ def test_camera_group_records_the_csi_camera_as_front_camera():
     assert '/camera_info' not in camera
 
 
+def recording_groups():
+    return yaml.safe_load((PACKAGE / 'config' / 'recording.yaml').read_text())['groups']
+
+
+def test_imu_group_records_the_imu():
+    assert recording_groups()['imu'] == ['/imu/data']
+
+
+def test_localization_group_records_filtered_position_and_global_odometry():
+    localization = recording_groups()['localization']
+    assert '/gps/filtered' in localization
+    assert '/odometry/global' in localization
+
+
+def test_imu_and_localization_groups_can_be_recorded_alone():
+    config = yaml.safe_load((PACKAGE / 'config' / 'recording.yaml').read_text())
+    cmd = log_kohl.record_command(config, 'imu,localization', '/bags/x')
+    assert {'/imu/data', '/gps/filtered', '/odometry/global'} <= set(cmd)
+    assert '/fix' not in cmd
+
+
 def test_dir_without_marker_is_a_problem(tmp_path):
     problems = log_kohl.output_dir_problems(str(tmp_path), 0)
     assert problems == [f'no marker file {tmp_path}/.pilsbot_bags']
