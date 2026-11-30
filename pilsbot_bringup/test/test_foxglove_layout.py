@@ -32,7 +32,9 @@ def test_every_configured_panel_is_placed_in_the_layout():
     assert sorted(panels_in(layout()['layout'])) == sorted(layout()['configById'])
 
 
-def test_map_shows_raw_fix_and_filtered_position():
+def test_map_gives_raw_fix_and_filtered_position_a_colour_and_disables_neither():
+    # The map panel draws every NavSatFix topic that is not disabled; a
+    # colour is what this layout sets for the topics it is meant to draw.
     config = map_panel()
     for topic in ('/fix', '/gps/filtered'):
         assert topic not in config['disabledTopics']
@@ -49,4 +51,5 @@ def test_map_follows_the_raw_fix_which_exists_without_localization():
 
 
 def test_map_topics_are_recorded():
-    assert set(map_panel()['topicColors']) <= recorded_topics()
+    config = map_panel()
+    assert set(config['topicColors']) | {config['followTopic']} <= recorded_topics()

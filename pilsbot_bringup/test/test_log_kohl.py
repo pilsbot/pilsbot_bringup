@@ -19,6 +19,14 @@ def load_launch_file():
 log_kohl = load_launch_file()
 
 
+def recording_config():
+    return yaml.safe_load((PACKAGE / 'config' / 'recording.yaml').read_text())
+
+
+def recording_groups():
+    return recording_config()['groups']
+
+
 def test_bag_names_differ_even_with_the_same_clock():
     now = datetime(1970, 1, 1)
     a, b = log_kohl.bag_name(now), log_kohl.bag_name(now)
@@ -27,23 +35,17 @@ def test_bag_names_differ_even_with_the_same_clock():
 
 
 def test_all_groups_record_rosout_and_static_data():
-    config = yaml.safe_load((PACKAGE / 'config' / 'recording.yaml').read_text())
-    cmd = log_kohl.record_command(config, 'all', '/bags/x')
+    cmd = log_kohl.record_command(recording_config(), 'all', '/bags/x')
     for topic in ('/rosout', '/tf_static', '/robot_description'):
         assert topic in cmd
 
 
 def test_camera_group_records_the_csi_camera_as_front_camera():
-    camera = yaml.safe_load((PACKAGE / 'config' / 'recording.yaml').read_text())[
-        'groups']['camera']
+    camera = recording_groups()['camera']
     assert '/front_camera/image_raw/compressed' in camera
     assert '/front_camera/camera_info' in camera
     assert '/image_raw/compressed' not in camera
     assert '/camera_info' not in camera
-
-
-def recording_groups():
-    return yaml.safe_load((PACKAGE / 'config' / 'recording.yaml').read_text())['groups']
 
 
 def test_imu_group_records_the_imu():
@@ -57,8 +59,7 @@ def test_localization_group_records_filtered_position_and_global_odometry():
 
 
 def test_imu_and_localization_groups_can_be_recorded_alone():
-    config = yaml.safe_load((PACKAGE / 'config' / 'recording.yaml').read_text())
-    cmd = log_kohl.record_command(config, 'imu,localization', '/bags/x')
+    cmd = log_kohl.record_command(recording_config(), 'imu,localization', '/bags/x')
     assert {'/imu/data', '/gps/filtered', '/odometry/global'} <= set(cmd)
     assert '/fix' not in cmd
 
