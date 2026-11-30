@@ -81,6 +81,7 @@ def test_real_is_the_default_and_starts_driver_gnss_and_lighting():
     assert started['pilsbot_driver']['hardware'] == 'real'
     assert started['pilsbot_driver']['use_sim_time'] == 'false'
     assert started['pilsbot_driver']['cameras'] == 'true'
+    assert started['pilsbot_driver']['color_camera_rate'] == '30'
 
 
 def test_real_runs_foxglove_on_wall_time():
@@ -120,17 +121,19 @@ def test_gazebo_says_why_gnss_and_lighting_are_missing():
 
 def test_hardware_use_sim_time_and_cameras_reach_the_driver():
     context, actions = expand(
-        hardware='gazebo', use_sim_time='true', robot_profile='p', cameras='false')
+        hardware='gazebo', use_sim_time='true', robot_profile='p', cameras='false',
+        color_camera_rate='15')
 
     assert includes(context, actions)['pilsbot_driver'] == {
         'robot_profile': 'p', 'hardware': 'gazebo', 'use_sim_time': 'true',
-        'cameras': 'false'}
+        'cameras': 'false', 'color_camera_rate': '15'}
 
 
-def test_gazebo_passes_cameras_true_to_the_driver_by_default():
+def test_gazebo_passes_cameras_true_and_the_robots_color_rate_to_the_driver_by_default():
     context, actions = expand(hardware='gazebo', use_sim_time='true')
 
     assert includes(context, actions)['pilsbot_driver']['cameras'] == 'true'
+    assert includes(context, actions)['pilsbot_driver']['color_camera_rate'] == '30'
 
 
 @pytest.mark.parametrize('use_sim_time, expected', [('true', True), ('false', False)])
@@ -163,3 +166,9 @@ def test_an_unknown_use_sim_time_fails_the_launch():
 def test_an_unknown_cameras_fails_the_launch(value):
     with pytest.raises(RuntimeError, match='"cameras"'):
         expand(cameras=value)
+
+
+@pytest.mark.parametrize('value', ['', '20', '15.0'])
+def test_an_unknown_color_camera_rate_fails_the_launch(value):
+    with pytest.raises(RuntimeError, match='"color_camera_rate"'):
+        expand(color_camera_rate=value)

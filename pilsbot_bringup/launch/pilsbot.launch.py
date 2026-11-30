@@ -115,6 +115,12 @@ def generate_launch_description():
                     '(nothing is rendered, control tests run faster). No effect with '
                     'hardware:=real.')
 
+    declare_color_camera_rate_cmd = DeclareLaunchArgument(
+        'color_camera_rate', default_value='30', choices=['15', '30'],
+        description='Update rate [Hz] of the Gazebo colour cameras (OAK colour, CSI). 30 is '
+                    'the robot\'s; 15 renders them with the mono and depth cameras, which '
+                    'makes the sim faster. No effect with hardware:=real.')
+
     declare_robot_profile_cmd = DeclareLaunchArgument(
         'robot_profile',
         default_value=robot_profile,
@@ -134,6 +140,7 @@ def generate_launch_description():
             'hardware': LaunchConfiguration('hardware'),
             'use_sim_time': LaunchConfiguration('use_sim_time'),
             'cameras': LaunchConfiguration('cameras'),
+            'color_camera_rate': LaunchConfiguration('color_camera_rate'),
         }.items(),
     )
 
@@ -159,6 +166,7 @@ def generate_launch_description():
     ld.add_action(declare_hardware_cmd)
     ld.add_action(declare_use_sim_time_cmd)
     ld.add_action(declare_cameras_cmd)
+    ld.add_action(declare_color_camera_rate_cmd)
     ld.add_action(declare_lighting_cmd)
     ld.add_action(declare_robot_profile_cmd)
     ld.add_action(declare_foxglove_cmd)
