@@ -79,7 +79,7 @@ def nodes(actions, executable):
 
 
 def flatten(parameters, prefix=''):
-    """{'a': {'b': 1}} -> {'a.b': 1}, as rclcpp reads a parameter file."""
+    """Flatten {'a': {'b': 1}} to {'a.b': 1}, as rclcpp reads a parameter file."""
     flat = {}
     for key, value in parameters.items():
         if isinstance(value, dict):
@@ -101,7 +101,7 @@ def bringup_share(monkeypatch):
 
 
 def node_parameters(context, node):
-    """The parameters the node gets: its parameter files, then its dictionaries."""
+    """Merge what the node gets: its parameter files, then its dictionaries."""
     name = evaluate(context, node._Node__node_name)
     merged = {}
     for entry in evaluate_parameters(context, node._Node__parameters):
