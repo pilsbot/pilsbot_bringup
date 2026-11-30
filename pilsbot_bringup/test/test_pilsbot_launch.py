@@ -9,11 +9,15 @@ from launch import LaunchContext
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.actions import LogInfo, OpaqueFunction
 from launch.utilities import normalize_to_list_of_substitutions, perform_substitutions
+from launch.utilities.type_utils import perform_typed_substitution
 from launch_ros.actions import Node
+import launch_ros.substitutions.find_package
 from launch_ros.utilities import evaluate_parameters
 import pytest
+import yaml
 
-LAUNCH_FILE = Path(__file__).resolve().parents[1] / 'launch' / 'pilsbot.launch.py'
+PACKAGE_DIR = Path(__file__).resolve().parents[1]
+LAUNCH_FILE = PACKAGE_DIR / 'launch' / 'pilsbot.launch.py'
 
 
 def expand(**arguments):
@@ -59,8 +63,7 @@ def includes(context, actions):
 
 def foxglove_parameters(context, actions):
     # Node._Node__parameters: Humble's launch_ros has no public accessor.
-    [bridge] = [a for a in actions
-                if isinstance(a, Node) and a.node_executable == 'foxglove_bridge']
+    [bridge] = nodes(actions, 'foxglove_bridge')
     merged = {}
     for entry in evaluate_parameters(context, bridge._Node__parameters):
         merged.update(entry)
@@ -69,6 +72,51 @@ def foxglove_parameters(context, actions):
 
 def log_messages(context, actions):
     return [evaluate(context, a.msg) for a in actions if isinstance(a, LogInfo)]
+
+
+def nodes(actions, executable):
+    return [a for a in actions if isinstance(a, Node) and a.node_executable == executable]
+
+
+def flatten(parameters, prefix=''):
+    """{'a': {'b': 1}} -> {'a.b': 1}, as rclcpp reads a parameter file."""
+    flat = {}
+    for key, value in parameters.items():
+        if isinstance(value, dict):
+            flat.update(flatten(value, f'{prefix}{key}.'))
+        else:
+            flat[f'{prefix}{key}'] = value
+    return flat
+
+
+@pytest.fixture
+def bringup_share(monkeypatch):
+    """FindPackageShare('pilsbot_bringup') finds this source tree, installed or not."""
+    find_package = launch_ros.substitutions.find_package
+    installed = find_package.get_package_share_directory
+
+    def share(package):
+        return str(PACKAGE_DIR) if package == 'pilsbot_bringup' else installed(package)
+    monkeypatch.setattr(find_package, 'get_package_share_directory', share)
+
+
+def node_parameters(context, node):
+    """The parameters the node gets: its parameter files, then its dictionaries."""
+    name = evaluate(context, node._Node__node_name)
+    merged = {}
+    for entry in evaluate_parameters(context, node._Node__parameters):
+        if isinstance(entry, Path):
+            content = yaml.safe_load(entry.read_text())
+            assert set(content) == {name}, 'the parameter file must be for this node'
+            merged.update(flatten(content[name]['ros__parameters']))
+        else:
+            merged.update(entry)
+    return merged
+
+
+def remappings(context, node):
+    return [(evaluate(context, source), evaluate(context, target))
+            for source, target in node._Node__remappings]
 
 
 # --- hardware:=real (the robot) ----------------------------------------------
@@ -95,6 +143,76 @@ def test_real_without_lights_still_starts_gnss():
     assert set(includes(context, actions)) == {'pilsbot_driver', 'pilsbot_gnss_receiver'}
 
 
+def test_real_without_lights_still_starts_the_imu_driver():
+    _, actions = expand(withLights='false')
+
+    assert len(nodes(actions, 'bno08x_driver')) == 1
+
+
+# The BNO085 IMU (bno08x_driver from the fork pilsbot/bno08x_ros2_driver,
+# agreed parameters: pilsbot_bringup#19).
+
+def test_real_starts_the_imu_driver_with_respawn_like_the_gnss_driver():
+    context, actions = expand()
+
+    [imu] = nodes(actions, 'bno08x_driver')
+    assert imu.node_package == 'bno08x_driver'
+    assert evaluate(context, imu._Node__node_name) == 'bno08x_driver'
+    assert perform_typed_substitution(context, imu._ExecuteLocal__respawn, bool) is True
+    assert imu._ExecuteLocal__respawn_delay == 5.0
+
+
+def test_real_imu_driver_publishes_imu_data():
+    context, actions = expand()
+
+    [imu] = nodes(actions, 'bno08x_driver')
+    # The driver publishes on the absolute topic /imu.
+    assert remappings(context, imu) == [('/imu', '/imu/data')]
+
+
+def test_real_imu_driver_parameters(bringup_share):
+    context, actions = expand()
+
+    [imu] = nodes(actions, 'bno08x_driver')
+    parameters = node_parameters(context, imu)
+    assert {k: v for k, v in parameters.items() if 'covariance' not in k} == {
+        'frame_id': 'imu_link',
+        'i2c.enabled': True,
+        'i2c.bus': '/dev/i2c-1',
+        'i2c.address': '0x4A',  # a string: the driver declares it as one
+        'publish.imu.enabled': True,
+        'publish.imu.rate': 100,
+        'publish.imu.orientation_report': 'game_rotation_vector',
+        'publish.magnetic_field.enabled': False,
+    }
+
+
+def diagonal(x, y, z):
+    return [x, 0.0, 0.0,
+            0.0, y, 0.0,
+            0.0, 0.0, z]
+
+
+def test_real_imu_driver_covariances(bringup_share):
+    context, actions = expand()
+
+    [imu] = nodes(actions, 'bno08x_driver')
+    parameters = node_parameters(context, imu)
+    assert parameters['publish.imu.orientation_covariance'] == diagonal(1.90e-3, 1.90e-3, 9.87)
+    assert parameters['publish.imu.gyrometer_covariance'] == diagonal(2.93e-3, 2.93e-3, 2.93e-3)
+    assert parameters['publish.imu.linear_covariance'] == diagonal(0.09, 0.09, 0.09)
+
+
+def test_real_imu_covariances_are_float_lists(bringup_share):
+    # The driver stops at start-up on an integer element (not a double[9]).
+    context, actions = expand()
+
+    [imu] = nodes(actions, 'bno08x_driver')
+    for name, value in node_parameters(context, imu).items():
+        if 'covariance' in name:
+            assert all(type(element) is float for element in value), name
+
+
 def test_real_says_nothing_about_the_simulation():
     context, actions = expand()
 
@@ -110,12 +228,18 @@ def test_gazebo_starts_no_gnss_and_no_lighting(with_lights):
     assert set(includes(context, actions)) == {'pilsbot_driver'}
 
 
-def test_gazebo_says_why_gnss_and_lighting_are_missing():
+def test_gazebo_starts_no_imu_driver():
+    _, actions = expand(hardware='gazebo', use_sim_time='true')
+
+    assert nodes(actions, 'bno08x_driver') == []
+
+
+def test_gazebo_says_why_gnss_imu_and_lighting_are_missing():
     context, actions = expand(hardware='gazebo', use_sim_time='true')
 
     [message] = log_messages(context, actions)
     assert 'hardware:=gazebo' in message
-    assert 'GNSS' in message and 'lighting' in message
+    assert 'GNSS' in message and 'IMU' in message and 'lighting' in message
 
 
 def test_hardware_use_sim_time_and_cameras_reach_the_driver():
