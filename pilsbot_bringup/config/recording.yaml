@@ -45,6 +45,23 @@ groups:
     - /heading
     - /time_reference
 
+  imu:
+    # BNO085 (bno08x_driver, frame imu_link): game rotation vector, gyro and
+    # accelerometer; localisation fuses only its yaw rate (spec pilsbot_vscode_ws#41).
+    - /imu/data
+
+  localization:
+    # Only published while pilsbot_navigation's localization.launch.py runs:
+    # navsat_transform_node's filtered position (both backends) and the EKF's
+    # pose in map (backend:=ekf only). Its map -> odom is in /tf (robot_state).
+    # A replay that runs its own localisation (pilsbot_navigation#10) must not
+    # play these topics or the bag's map -> odom transforms back, or there are
+    # two publishers of each (only one map -> odom is allowed, spec
+    # pilsbot_vscode_ws#41): leave this group out of the playback and drop
+    # map -> odom from the bag's /tf (the rest of /tf is still needed).
+    - /gps/filtered
+    - /odometry/global
+
   camera:
     # Transition (ADR 0003): the cameras run in the Foxy camera container, so
     # the OAK topics are the Foxy names. The OAK (pilsbot_depthai foxy-devel,

@@ -74,7 +74,10 @@
       "zoomLevel": 18,
       "followTopic": "/fix",
       "disabledTopics": [],
-      "topicColors": {}
+      "topicColors": {
+        "/fix": "#f5a623",
+        "/gps/filtered": "#1e88e5"
+      }
     },
     "Plot!drive": {
       "title": "Speed and steering",
