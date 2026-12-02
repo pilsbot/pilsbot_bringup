@@ -20,6 +20,7 @@ setup(
     entry_points={
         'console_scripts': [
             'convert_legacy_bag = pilsbot_log_tools.convert_legacy_bag:main',
+            'gnss_drift = pilsbot_log_tools.gnss_drift:main',
         ],
     },
 )
