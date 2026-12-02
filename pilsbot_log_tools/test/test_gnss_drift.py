@@ -4,6 +4,8 @@
 import csv
 from dataclasses import dataclass
 import math
+import re
+import sqlite3
 
 from builtin_interfaces.msg import Time
 from nav_msgs.msg import Odometry
@@ -15,6 +17,7 @@ from sensor_msgs.msg import JointState
 from sensor_msgs.msg import NavSatFix
 from sensor_msgs.msg import NavSatStatus
 from synthetic_gnss import gauss_markov
+import yaml
 
 from pilsbot_log_tools import gnss_drift
 from pilsbot_log_tools.gnss_drift import analyse
@@ -66,12 +69,17 @@ def stamp(ns):
 def write_bag(uri, timeline=TIMELINE, storage_id='mcap', motion='odom', seed=11,
               odom_frame='odom', uptime_stamps=False, max_bagfile_duration=0,
               no_fix_at=NO_FIX_AT, nan_at=NAN_AT, missing_at=MISSING_AT, fix=True,
-              motion_hz=2):
+              motion_hz=2, odom_twist='speed', errors=None):
     """
-    Write a bag; motion is 'odom', 'wheel_velocity', 'wheel_position' or None.
+    Write a bag; motion is 'odom', 'wheel_velocity', 'wheel_position', None, or a tuple of them.
 
     Odometry or wheel joints at motion_hz from t = 0, fixes at 1 Hz from t = 0.5 s.
+    odom_twist 'nan' writes odometry with a NaN twist, 'none' the /odom topic
+    without messages. errors(rng, times) -> (len(times), 3) replaces the
+    Gauss-Markov error (east, north, up).
     """
+    kinds = (motion,) if isinstance(motion, str) else tuple(motion or ())
+    wheels = next((k for k in kinds if k != 'odom'), None)
     total = sum(s.seconds for s in timeline)
     edges = np.cumsum([0] + [s.seconds for s in timeline])
 
@@ -91,8 +99,8 @@ def write_bag(uri, timeline=TIMELINE, storage_id='mcap', motion='odom', seed=11,
            rosbag2_py.ConverterOptions('cdr', 'cdr'))
     types = {'/fix': 'sensor_msgs/msg/NavSatFix', '/odom': 'nav_msgs/msg/Odometry',
              '/joint_states': 'sensor_msgs/msg/JointState'}
-    for topic in (['/fix'] if fix else []) + (
-            ['/odom'] if motion == 'odom' else ['/joint_states'] if motion else []):
+    for topic in (['/fix'] if fix else []) + (['/odom'] if 'odom' in kinds else []) + (
+            ['/joint_states'] if wheels else []):
         w.create_topic(rosbag2_py.TopicMetadata(
             name=topic, type=types[topic], serialization_format='cdr'))
 
@@ -102,28 +110,31 @@ def write_bag(uri, timeline=TIMELINE, storage_id='mcap', motion='odom', seed=11,
         t = k / motion_hz
         ns = START_NS + k * S // motion_hz
         moving = segment_at(t).kind == 'drive'
-        if motion == 'odom':
+        if 'odom' in kinds and odom_twist != 'none':
             odom = Odometry()
             odom.header.stamp = stamp(4711 * S + k * S // motion_hz) if uptime_stamps \
                 else stamp(ns)
             odom.header.frame_id, odom.child_frame_id = odom_frame, 'base_footprint'
             odom.twist.twist.linear.x = SPEED if moving else 1e-4
             odom.twist.twist.angular.z = 0.05 if moving else 0.0
+            if odom_twist == 'nan':
+                odom.twist.twist.linear.x = odom.twist.twist.angular.z = math.nan
             messages.append(('/odom', odom, ns))
-        elif motion:
+        if wheels:
             rate = SPEED / WHEEL_RADIUS if moving else 0.0
             js = JointState(name=['rear_wheel_left_joint', 'rear_wheel_right_joint',
                                   'steering_axle_joint'])
             js.header.stamp = stamp(ns)
             js.position = [wheel_angle, wheel_angle, 0.0]
-            if motion == 'wheel_velocity':
+            if wheels == 'wheel_velocity':
                 js.velocity = [rate, rate, 0.0]
             wheel_angle += rate / motion_hz
             messages.append(('/joint_states', js, ns))
 
     rng = np.random.default_rng(seed)
     fix_times = np.arange(total) + 0.5
-    errors = gauss_markov(rng, fix_times, SIGMA, TAU, JITTER, columns=3)
+    errors = errors(rng, fix_times) if errors else \
+        gauss_markov(rng, fix_times, SIGMA, TAU, JITTER, columns=3)
     north_m, east_m = metres_per_degree(LAT0)
     for i, t in enumerate(fix_times if fix else []):
         second = int(t)
@@ -251,11 +262,50 @@ def test_short_runs_of_a_status_are_left_out_of_the_fits(bags):
 # Inputs
 
 
+def to_foxy_format(uri):
+    """
+    Turn a sqlite3 bag Humble wrote into Foxy's format, in place.
+
+    Foxy's rosbag2 (0.3) wrote metadata version 4 (no per-file list) and a
+    .db3 without Humble's schema and metadata tables, with its own QoS
+    strings; the Kohlfahrt bags are in WAL mode.
+    """
+    [db3] = uri.glob('*.db3')
+    db = sqlite3.connect(db3)
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('DROP TABLE schema')
+    db.execute('DROP TABLE metadata')
+    db.execute('UPDATE topics SET offered_qos_profiles = ?', (FOXY_QOS,))
+    db.commit()
+    db.close()
+    info = yaml.safe_load((uri / 'metadata.yaml').read_text())['rosbag2_bagfile_information']
+    info['version'] = 4
+    del info['files']
+    for t in info['topics_with_message_count']:
+        t['topic_metadata']['offered_qos_profiles'] = FOXY_QOS
+    (uri / 'metadata.yaml').write_text(yaml.safe_dump({'rosbag2_bagfile_information': info}))
+    return uri
+
+
+# As Foxy's ros2 bag record stored a reliable, volatile publisher's QoS.
+FOXY_QOS = ('- history: 3\n  depth: 0\n  reliability: 1\n  durability: 2\n'
+            '  deadline:\n    sec: 2147483647\n    nsec: 4294967295\n'
+            '  lifespan:\n    sec: 2147483647\n    nsec: 4294967295\n'
+            '  liveliness: 1\n'
+            '  liveliness_lease_duration:\n    sec: 2147483647\n    nsec: 4294967295\n'
+            '  avoid_ros_namespace_conventions: false')
+
+
 def test_reads_a_foxy_sqlite3_bag_directly(bags):
     # Foxy: odometry in odom_raw, stamped with the uptime; the recording time counts.
     timeline = [Segment('drive', 10), Segment('stand', 120), Segment('drive', 10)]
-    uri = write_bag(bags / 'foxy', timeline, storage_id='sqlite3', odom_frame='odom_raw',
-                    uptime_stamps=True, no_fix_at=(), nan_at=(), missing_at=())
+    uri = to_foxy_format(write_bag(
+        bags / 'foxy', timeline, storage_id='sqlite3', odom_frame='odom_raw',
+        uptime_stamps=True, no_fix_at=(), nan_at=(), missing_at=()))
+    [db3] = uri.glob('*.db3')
+    tables = {r[0] for r in sqlite3.connect(db3).execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert tables == {'topics', 'messages'}
     [standstill] = analyse([uri], Config()).standstills
     assert standstill.start == pytest.approx(12.0)
     assert standstill.counts['plain'] == 116
@@ -267,6 +317,25 @@ def test_reads_a_bag_split_into_several_mcap_files(bags):
     result = analyse([uri], Config())
     assert [round(s.start) for s in result.standstills] == [32, 762]
     assert result.standstills[1].counts['sbas'] == 891
+
+
+def test_reads_a_split_recording_without_metadata_from_its_directory(bags):
+    # A crash or power cut on the robot leaves the .mcap files without metadata.yaml.
+    uri = write_bag(bags / 'split_without_metadata', max_bagfile_duration=300)
+    (uri / 'metadata.yaml').unlink()
+    assert len(list(uri.glob('*.mcap'))) > 1
+    result = analyse([uri], Config())
+    assert [round(s.start) for s in result.standstills] == [32, 762]
+    assert result.standstills[1].counts['sbas'] == 891
+
+
+def test_an_unreadable_file_is_a_clear_error(tmp_path, capsys):
+    broken = tmp_path / 'broken.mcap'
+    broken.write_bytes(b'\x89MCAP0\r\n' + bytes(range(256)) * 4)
+    with pytest.raises(GnssDriftError, match='broken.mcap'):
+        analyse([broken], Config())
+    assert main([str(broken)]) == 1
+    assert capsys.readouterr().err.startswith('gnss_drift: error: ')
 
 
 def test_a_bag_given_twice_counts_once(bags):
@@ -285,6 +354,28 @@ def test_without_odom_the_wheel_speeds_tell_the_standstills(bags, motion):
     assert result.motion_source == '/joint_states (wheel speeds)'
     [standstill] = result.standstills
     assert standstill.start == pytest.approx(12.0, abs=0.15)
+
+
+@pytest.mark.parametrize('odom_twist', ['nan', 'none'])
+def test_odometry_without_a_finite_twist_is_a_clear_error(bags, odom_twist, capsys):
+    # Controllers configured but never active (hoverboard off): /odom is
+    # there, but tells nothing. Not 'no standstill'.
+    uri = write_bag(bags / f'odom_{odom_twist}', odom_twist=odom_twist)
+    with pytest.raises(GnssDriftError, match='/odom has no message with a finite twist'):
+        analyse([uri], Config())
+    assert main([str(uri)]) == 1
+    assert 'no standstill' not in capsys.readouterr().out
+
+
+def test_odometry_without_a_finite_twist_falls_back_to_the_wheel_speeds(bags):
+    timeline = [Segment('drive', 10), Segment('stand', 120), Segment('drive', 10)]
+    uri = write_bag(bags / 'odom_nan_wheels', timeline, motion=('odom', 'wheel_velocity'),
+                    odom_twist='nan', no_fix_at=(), nan_at=(), missing_at=())
+    result = analyse([uri], Config())
+    assert result.motion_source == \
+        '/joint_states (wheel speeds; /odom has no message with a finite twist)'
+    [standstill] = result.standstills
+    assert standstill.start == pytest.approx(12.0, abs=0.6)
 
 
 def test_without_odom_and_wheel_speeds_is_a_clear_error(bags, capsys):
@@ -311,12 +402,66 @@ def test_prints_the_report_with_the_relay_comparison(bag, tmp_path, capsys):
     out = capsys.readouterr().out
     assert 'standstills: 2' in out
     assert 'not observable' in out
-    assert 'biased low' in out
+    assert 'poorly determined' in out
     relay = [line for line in out.splitlines() if line.startswith('relay model')]
     assert relay and 'drift 1.5 m' in relay[0] and 'tau 60 s' in relay[0] \
         and 'jitter 0.2 m' in relay[0] and str(script) in relay[0]
     assert any(line.strip().startswith('plain vs relay') for line in out.splitlines())
     assert any(line.strip().startswith('SBAS vs relay') for line in out.splitlines())
+
+
+def random_walk(rng, times):
+    # Steps of 0.2 m per second, no jitter: tau runs to its upper bound, jitter to its lower.
+    return np.cumsum(rng.normal(0.0, 0.2, (len(times), 3)), axis=0)
+
+
+def white(rng, times):
+    return rng.normal(0.0, 1.0, (len(times), 3))
+
+
+def report(uri, capsys):
+    assert main([str(uri)]) == 0
+    return capsys.readouterr().out
+
+
+def fit_lines(out):
+    return [line for line in out.splitlines() if 'fit plain:' in line or
+            line.strip().startswith('plain:')]
+
+
+def test_report_of_a_drift_that_looks_like_a_random_walk(bags, capsys):
+    timeline = [Segment('drive', 10), Segment('stand', 300), Segment('drive', 10)]
+    uri = write_bag(bags / 'random_walk', timeline, errors=random_walk,
+                    no_fix_at=(), nan_at=(), missing_at=())
+    out = report(uri, capsys)
+    lines = fit_lines(out)
+    assert len(lines) == 2                      # the standstill's fit and the pooled one
+    for line in lines:
+        assert 'tau >= ' in line and '(at the bound: a random walk to the data)' in line
+        assert 'jitter 0.00 m (at the bound)' in line
+    assert 'tau and sigma are poorly determined (only sigma^2/tau holds)' in out
+    assert 'biased low' not in out.split('notes:')[0]
+    [relay] = [line for line in out.splitlines() if 'plain vs relay' in line]
+    assert re.search(r'tau x[\d.]+ \[[\d.]+, open\]', relay)
+    assert relay.endswith('(runs short: tau and drift are not reliable)')
+
+
+def test_report_of_white_errors_shows_no_drift(bags, capsys):
+    # No drift to fit: neither a random walk nor a short-run bias.
+    timeline = [Segment('drive', 10), Segment('stand', 100), Segment('drive', 10)]
+    uri = write_bag(bags / 'white', timeline, errors=white,
+                    no_fix_at=(), nan_at=(), missing_at=())
+    out = report(uri, capsys)
+    lines = fit_lines(out)
+    assert len(lines) == 2
+    for line in lines:
+        assert 'no drift detectable' in line
+        assert re.search(r'white ([\d.]+) m', line)
+        assert 0.8 < float(re.search(r'white ([\d.]+) m', line)[1]) < 1.2
+    assert 'random walk' not in out
+    assert 'poorly determined (only' not in out
+    [relay] = [line for line in out.splitlines() if 'plain vs relay' in line]
+    assert 'no drift detectable' in relay and 'runs short' not in relay
 
 
 def test_no_standstill_long_enough_is_reported_with_exit_code_0(bag, capsys):

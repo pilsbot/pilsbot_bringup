@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from synthetic_gnss import gauss_markov
 
+from pilsbot_log_tools.gauss_markov import DRIFT_LIKELIHOOD_RATIO
 from pilsbot_log_tools.gauss_markov import fit
 from pilsbot_log_tools.gauss_markov import restricted_log_likelihood
 from pilsbot_log_tools.gauss_markov import Series
@@ -59,6 +60,7 @@ def test_likelihood_matches_the_dense_gaussian_with_an_unknown_mean():
 def test_recovers_sigma_tau_and_jitter_within_their_standard_errors(
         seed, sigma, tau, jitter, count, length):
     result = fit(runs(seed, sigma, tau, jitter, count, length))
+    assert result.drift_detected
     assert result.tau_separable
     assert within(result.sigma, sigma, result.se['sigma'])
     assert within(result.tau, tau, result.se['tau'])
@@ -116,9 +118,37 @@ def test_a_random_walk_leaves_tau_open_but_gives_the_diffusion():
     rng = np.random.default_rng(9)
     walk = np.cumsum(rng.normal(0.0, 0.2, (300, 2)), axis=0)
     result = fit([Series(np.arange(300.0), walk)])
+    assert result.drift_detected
     assert result.runs_short
     assert result.interval('tau')[1] > 10 * 300.0
     assert result.diffusion == pytest.approx(0.2 ** 2 / 2.0, rel=0.3)
+
+
+@pytest.mark.parametrize('seed, length', [(10, 100), (11, 100), (12, 300), (13, 900)])
+def test_white_noise_shows_no_drift(seed, length):
+    # Nothing to fit a drift to: no tau to be biased, the total is the white sigma.
+    rng = np.random.default_rng(seed)
+    result = fit([Series(np.arange(float(length)), rng.normal(0.0, 1.0, (length, 2)))])
+    assert not result.drift_detected
+    assert result.drift_likelihood_ratio < DRIFT_LIKELIHOOD_RATIO
+    assert not result.runs_short
+    assert result.white_sigma == pytest.approx(1.0, rel=0.1)
+    assert result.total == result.white_sigma
+
+
+def test_a_drift_faster_than_the_fixes_puts_tau_at_its_lower_bound():
+    # Errors correlated only from one fix to the next (moving average): a GM
+    # drift cannot be faster than half a step, so tau sits at that bound. Its
+    # interval is closed above, and the runs are long enough for it.
+    rng = np.random.default_rng(14)
+    noise = rng.normal(0.0, 1.0, (6001, 2))
+    values = noise[1:] + 0.12 * noise[:-1]
+    result = fit([Series(np.arange(6000.0), values)])
+    assert 'tau_low' in result.at_bound
+    assert result.drift_detected
+    low, high = result.interval('tau')
+    assert low == 0.0 and result.tau <= high < 10.0
+    assert not result.runs_short
 
 
 def test_too_few_samples_give_no_fit():
