@@ -1,6 +1,7 @@
 # gnss_drift on synthetic bags written here: drives and standstills, a
 # known Gauss-Markov error plus jitter on /fix, plain and SBAS fixes,
 # invalid fixes and a gap. No real bag is read.
+from collections import Counter
 import csv
 from dataclasses import dataclass
 import math
@@ -20,12 +21,18 @@ from synthetic_gnss import gauss_markov
 import yaml
 
 from pilsbot_log_tools import gnss_drift
+from pilsbot_log_tools.gauss_markov import Fit
 from pilsbot_log_tools.gnss_drift import analyse
+from pilsbot_log_tools.gnss_drift import Analysis
+from pilsbot_log_tools.gnss_drift import AxisStats
 from pilsbot_log_tools.gnss_drift import Config
+from pilsbot_log_tools.gnss_drift import format_report
 from pilsbot_log_tools.gnss_drift import GnssDriftError
 from pilsbot_log_tools.gnss_drift import main
 from pilsbot_log_tools.gnss_drift import RELAY_FALLBACK
 from pilsbot_log_tools.gnss_drift import relay_model
+from pilsbot_log_tools.gnss_drift import RelayModel
+from pilsbot_log_tools.gnss_drift import Standstill
 
 S = 10**9
 START_NS = 1_700_000_000 * S
@@ -329,6 +336,16 @@ def test_reads_a_split_recording_without_metadata_from_its_directory(bags):
     assert result.standstills[1].counts['sbas'] == 891
 
 
+def test_a_truncated_last_mcap_file_is_read_up_to_its_end(bags):
+    # A power cut mid-write: no metadata.yaml, the last file without its footer.
+    uri = write_bag(bags / 'split_truncated', max_bagfile_duration=300)
+    (uri / 'metadata.yaml').unlink()
+    last = sorted(uri.glob('*.mcap'), key=lambda f: int(f.stem.rsplit('_', 1)[1]))[-1]
+    last.write_bytes(last.read_bytes()[:len(last.read_bytes()) // 2])
+    result = analyse([uri], Config())
+    assert [round(s.start) for s in result.standstills][:2] == [32, 762]
+
+
 def test_an_unreadable_file_is_a_clear_error(tmp_path, capsys):
     broken = tmp_path / 'broken.mcap'
     broken.write_bytes(b'\x89MCAP0\r\n' + bytes(range(256)) * 4)
@@ -411,7 +428,7 @@ def test_prints_the_report_with_the_relay_comparison(bag, tmp_path, capsys):
 
 
 def random_walk(rng, times):
-    # Steps of 0.2 m per second, no jitter: tau runs to its upper bound, jitter to its lower.
+    # Steps of 0.2 m per second, no jitter: tau poorly determined, jitter at its lower bound.
     return np.cumsum(rng.normal(0.0, 0.2, (len(times), 3)), axis=0)
 
 
@@ -429,7 +446,7 @@ def fit_lines(out):
             line.strip().startswith('plain:')]
 
 
-def test_report_of_a_drift_that_looks_like_a_random_walk(bags, capsys):
+def test_report_of_a_drift_like_a_random_walk(bags, capsys):
     timeline = [Segment('drive', 10), Segment('stand', 300), Segment('drive', 10)]
     uri = write_bag(bags / 'random_walk', timeline, errors=random_walk,
                     no_fix_at=(), nan_at=(), missing_at=())
@@ -437,13 +454,58 @@ def test_report_of_a_drift_that_looks_like_a_random_walk(bags, capsys):
     lines = fit_lines(out)
     assert len(lines) == 2                      # the standstill's fit and the pooled one
     for line in lines:
-        assert 'tau >= ' in line and '(at the bound: a random walk to the data)' in line
-        assert 'jitter 0.00 m (at the bound)' in line
-    assert 'tau and sigma are poorly determined (only sigma^2/tau holds)' in out
+        assert re.search(r'jitter 0\.0\d m \(at the bound\)', line)
+    assert out.count('runs < 5 tau: tau and sigma are poorly determined '
+                     '(only sigma^2/tau holds)') == 2
     assert 'biased low' not in out.split('notes:')[0]
     [relay] = [line for line in out.splitlines() if 'plain vs relay' in line]
-    assert re.search(r'tau x[\d.]+ \[[\d.]+, open\]', relay)
     assert relay.endswith('(runs short: tau and drift are not reliable)')
+
+
+def fitted(tau, at_bound, tau_limit):
+    return Fit(sigma=2.0, tau=tau, jitter=0.3, se={'sigma': 0.1, 'tau': math.inf, 'jitter': 0.05},
+               at_bound=frozenset(at_bound), fixes=600, runs=2, longest=300.0,
+               white_sigma=1.5, drift_likelihood_ratio=80.0, _tau_limit=lambda z: tau_limit)
+
+
+def analysis_with(f):
+    axes = {a: AxisStats(std=1.0, max=2.0, drift=0.5) for a in ('east', 'north', 'up')}
+    standstill = Standstill(number=1, start=10.0, duration=300.0, start_ns=START_NS,
+                            counts={'plain': 300, 'sbas': 0, 'gbas': 0, 'no_fix': 0, 'nan': 0},
+                            gaps=0, longest_gap=1.0, axes=axes, reported={}, fits={'plain': f})
+    return Analysis(bags=['bag'], config=Config(), motion_source='/odom',
+                    fixes=Counter(plain=300), skipped={'no_fix': 0, 'nan': 0},
+                    standstills=[standstill], pooled={'plain': f}, reported={})
+
+
+RELAY = RelayModel(sigma_drift=2.0, tau=120.0, sigma_jitter=0.3, source='relay.py')
+
+
+def test_report_of_a_tau_at_its_upper_bound():
+    # Indistinguishable from a random walk: tau has only a lower limit.
+    out = format_report(analysis_with(fitted(1e5, {'tau'}, 400.0)), RELAY)
+    lines = fit_lines(out)
+    assert len(lines) == 2
+    for line in lines:
+        assert 'tau >= 400 s (at the bound: a random walk to the data)' in line
+    assert out.count('runs < 5 tau: tau and sigma are poorly determined') == 2
+    [relay] = [line for line in out.splitlines() if 'plain vs relay' in line]
+    assert 'tau x833.33 [3.33, open]' in relay
+    assert relay.endswith('(runs short: tau and drift are not reliable)')
+
+
+def test_report_of_a_tau_at_its_lower_bound():
+    # Faster than the fixes: tau has only an upper limit, and the runs are long enough.
+    out = format_report(analysis_with(fitted(0.5, {'tau_low'}, 0.7)), RELAY)
+    lines = fit_lines(out)
+    assert len(lines) == 2
+    for line in lines:
+        assert 'tau <= 0.7 s (at the lower bound: faster than the fixes, hard to tell ' \
+            'from the jitter)' in line
+    assert 'runs < 5 tau' not in out
+    [relay] = [line for line in out.splitlines() if 'plain vs relay' in line]
+    assert 'tau x0.00 [0.00, 0.01]' in relay
+    assert 'runs short' not in relay
 
 
 def test_report_of_white_errors_shows_no_drift(bags, capsys):

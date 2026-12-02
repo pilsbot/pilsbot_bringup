@@ -19,15 +19,21 @@ What a standstill can show (README for more):
 - mu, and so the receiver's bias, is not observable. Errors whose
   correlation time is much longer than the standstills look like bias and
   are missing from sigma.
-- tau needs runs of several tau. From shorter runs the estimate is biased
-  low and may not separate from a random walk (tau at its upper bound or with
-  a huge interval: only sigma^2 / tau, the diffusion, is determined).
-  runs_short flags fits whose longest run is below SHORT_RUN_TAUS times the
-  upper end of tau's interval (the estimate itself runs low).
+- tau needs runs of several tau. From shorter runs the estimate is poorly
+  determined (from a single run, biased low; pooled over many, scattered
+  both ways) and may not separate from a random walk (tau at its upper bound
+  or with a huge interval: only sigma^2 / tau, the diffusion, is
+  determined). runs_short flags fits whose longest run is below
+  SHORT_RUN_TAUS times the upper end of tau's interval.
+- The data may show no drift at all: white errors, or a drift too slow to
+  change within the runs. drift_detected compares the fit with white noise
+  alone (likelihood ratio); without a detectable drift, sigma and tau mean
+  nothing and total is the white sigma.
 
 Uncertainties are standard errors of the logarithms (log sigma, log tau,
 log jitter) from the curvature of the restricted likelihood; interval()
-turns them into factors. A parameter at a bound has an open interval.
+turns them into factors. A parameter at a bound has an open interval; tau
+at a bound gets its other end from the profile likelihood.
 """
 from dataclasses import dataclass
 from dataclasses import field
@@ -45,7 +51,10 @@ PARAMETERS = ('sigma', 'tau', 'jitter')
 TAU_MAX = 1e5                   # s; at this bound the drift is a random walk to the data
 JITTER_RATIO_MIN = 3e-3         # jitter / sigma
 JITTER_RATIO_MAX = 10.0
-SHORT_RUN_TAUS = 5.0            # runs shorter than this many tau bias tau low
+SHORT_RUN_TAUS = 5.0            # runs shorter than this many tau leave tau poorly determined
+# 2 x log-likelihood gain over white noise for a drift to count: white noise
+# gave at most 7.1 in 120 simulated runs of 100 to 900 fixes.
+DRIFT_LIKELIHOOD_RATIO = 10.0
 MIN_SAMPLES = 3                 # per run
 _HESSIAN_STEP = 1e-2
 _AT_BOUND = 1e-3                # in log space
@@ -85,13 +94,28 @@ class Fit:
     fixes: int                  # samples (rows) used
     runs: int
     longest: float              # s, longest run
+    white_sigma: float = math.nan   # m per axis, white noise alone fitted
+    # 2 x (log-likelihood of the fit - of white noise alone)
+    drift_likelihood_ratio: float = math.inf
     log_likelihood: float = field(repr=False, default=math.nan)
-    # z -> lower limit of tau from the profile likelihood, for a tau at its upper bound.
-    _tau_lower: object = field(repr=False, compare=False, default=None)
+    # z -> the other end of tau's interval from the profile likelihood, for a
+    # tau at a bound.
+    _tau_limit: object = field(repr=False, compare=False, default=None)
+
+    @property
+    def drift_detected(self):
+        """Whether the drift fits the data better than white noise alone."""
+        return self.drift_likelihood_ratio >= DRIFT_LIKELIHOOD_RATIO
 
     @property
     def total(self):
-        """Return the error's total sigma per axis, as in the relay's covariance."""
+        """
+        Return the error's total sigma per axis, as in the relay's covariance.
+
+        Without a detectable drift the white sigma: the fitted sigma is then arbitrary.
+        """
+        if not self.drift_detected:
+            return self.white_sigma
         return math.hypot(self.sigma, self.jitter)
 
     @property
@@ -109,13 +133,23 @@ class Fit:
 
     @property
     def runs_short(self):
-        """Longest run below SHORT_RUN_TAUS times the upper end of tau's 68 % interval."""
-        return self.longest < SHORT_RUN_TAUS * self.interval('tau')[1]
+        """
+        Longest run below SHORT_RUN_TAUS times the upper end of tau's 68 % interval.
+
+        False without a detectable drift: there is no tau to determine.
+        """
+        return self.drift_detected and self.longest < SHORT_RUN_TAUS * self.interval('tau')[1]
 
     def interval(self, name, z=1.0):
-        """(low, high) of a parameter at z standard errors; open at a bound."""
-        if name == 'tau' and not self.tau_separable:
-            return (self._tau_lower(z) if self._tau_lower else 0.0), math.inf
+        """
+        (low, high) of a parameter at z standard errors; open at a bound.
+
+        tau at its upper bound: (profile limit, inf); at its lower bound: (0, profile limit).
+        """
+        if name == 'tau' and 'tau' in self.at_bound:
+            return (self._tau_limit(z) if self._tau_limit else 0.0), math.inf
+        if name == 'tau' and 'tau_low' in self.at_bound:
+            return 0.0, (self._tau_limit(z) if self._tau_limit else math.inf)
         value, se = getattr(self, name), self.se[name]
         if not math.isfinite(se):
             return 0.0, math.inf
@@ -212,7 +246,9 @@ def fit(series):
         return _concentrated(series, math.exp(p[0]), math.exp(p[1]))[0]
 
     best = None
-    for tau0 in (longest / 4.0, longest, 4.0 * longest):
+    # The last start finds a drift faster than a few fixes, which the others
+    # miss in the flat white-noise valley at large tau.
+    for tau0 in (longest / 4.0, longest, 4.0 * longest, 4.0 * float(np.median(steps))):
         start = [min(max(math.log(tau0), log_tau_bounds[0]), log_tau_bounds[1]),
                  math.log(0.05)]
         result = minimize(objective, start, method='Nelder-Mead',
@@ -236,26 +272,54 @@ def fit(series):
     se = _standard_errors(series, theta, at_bound)
     sigma, tau, jitter = np.exp(theta)
 
-    def tau_lower(z):
-        return _profile_tau_lower(series, best.fun + 0.5 * z * z, log_tau_bounds[0],
-                                  log_tau, log_ratio_bounds)
+    def tau_limit(z):
+        far = log_tau_bounds[0] if 'tau' in at_bound else log_tau_bounds[1]
+        return _profile_tau_limit(series, best.fun + 0.5 * z * z, log_tau, far,
+                                  log_ratio_bounds)
 
+    white_nll, white_variance = _white(series)
     return Fit(sigma=float(sigma), tau=float(tau), jitter=float(jitter), se=se,
                at_bound=frozenset(at_bound), fixes=sum(len(s.times) for s in series),
-               runs=len(series), longest=longest, log_likelihood=-best.fun,
-               _tau_lower=tau_lower if 'tau' in at_bound else None)
+               runs=len(series), longest=longest, white_sigma=math.sqrt(white_variance),
+               drift_likelihood_ratio=max(0.0, 2.0 * (white_nll - best.fun)),
+               log_likelihood=-best.fun,
+               _tau_limit=tau_limit if {'tau', 'tau_low'} & at_bound else None)
 
 
-def _profile_tau_lower(series, target, log_tau_min, log_tau_hat, log_ratio_bounds):
-    """Return the smallest tau whose profile -log-likelihood is below target (0: none)."""
+def _white(series):
+    """
+    (-log-likelihood, variance) of white noise alone, the REML counterpart of _concentrated.
+
+    C = v I per column: log det C + log 1'C^-1 1 = (n - 1) log v + log n.
+    """
+    quadratic = log_n = dof = 0.0
+    for s in series:
+        n, k = s.values.shape
+        quadratic += float(np.sum((s.values - s.values.mean(axis=0)) ** 2))
+        log_n += k * math.log(n)
+        dof += (n - 1) * k
+    variance = quadratic / dof
+    if not variance > 0.0:
+        return math.inf, 0.0
+    return 0.5 * (log_n + dof * math.log(variance) + dof
+                  + dof * math.log(2.0 * math.pi)), variance
+
+
+def _profile_tau_limit(series, target, log_tau_hat, log_tau_far, log_ratio_bounds):
+    """
+    Return the tau between the estimate and log_tau_far where the profile reaches target.
+
+    The profile -log-likelihood maximised over the jitter; if it stays below
+    target up to log_tau_far: 0 (searching down) or inf (searching up).
+    """
     def profile(log_tau):
         return minimize_scalar(
             lambda lr: _concentrated(series, math.exp(log_tau), math.exp(lr))[0],
             bounds=log_ratio_bounds, method='bounded', options={'xatol': 1e-3}).fun
 
-    if profile(log_tau_min) <= target:
-        return 0.0
-    return math.exp(brentq(lambda lt: profile(lt) - target, log_tau_min, log_tau_hat,
+    if profile(log_tau_far) <= target:
+        return 0.0 if log_tau_far < log_tau_hat else math.inf
+    return math.exp(brentq(lambda lt: profile(lt) - target, log_tau_far, log_tau_hat,
                            xtol=1e-3))
 
 

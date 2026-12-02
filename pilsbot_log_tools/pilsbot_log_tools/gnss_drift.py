@@ -14,10 +14,12 @@ standstills: the fit pooled per status, next to the sim relay's model
 What a standstill cannot show: the constant part of the error (the bias).
 Errors that vary slower than the standstills last look like bias and are
 missing from sigma, and tau from standstills shorter than about 5 tau is
-biased low. The report says when that applies.
+poorly determined. The report says when that applies, and when the data
+show no drift at all.
 
 Input: rosbag2 bags (directories or .mcap/.db3 files), MCAP or sqlite3,
-several at once (a recording split into files, in any order). Foxy-era
+several at once (a recording split into files, in any order; a directory
+without metadata.yaml is read file by file). Foxy-era
 sqlite3 bags are read directly; convert_legacy_bag is not needed (their
 odometry is in odom_raw at the front axle and stamped with the uptime: only
 its speeds and the recording times are used). Reading a WAL-mode sqlite3
@@ -47,7 +49,7 @@ from sensor_msgs.msg import NavSatFix
 from sensor_msgs.msg import NavSatStatus
 import yaml
 
-from pilsbot_log_tools.convert_legacy_bag import resolve_input
+from pilsbot_log_tools.gauss_markov import DRIFT_LIKELIHOOD_RATIO
 from pilsbot_log_tools.gauss_markov import fit
 from pilsbot_log_tools.gauss_markov import Series
 from pilsbot_log_tools.gauss_markov import SHORT_RUN_TAUS
@@ -216,36 +218,47 @@ def metres_per_degree(lat_deg):
     return math.radians(1.0) * meridian, math.radians(1.0) * prime_vertical * math.cos(lat)
 
 
+def _storage_id(path):
+    return 'mcap' if path.suffix == '.mcap' else 'sqlite3'
+
+
 def bag_inputs(path):
     """
-    (uri, storage id) to open for a bag directory or file.
+    [(uri, storage id)] to open for a bag directory or file.
 
     A directory whose metadata.yaml lists files that all exist (a recording
-    split into several files, or a Foxy bag) is opened as a whole; anything
-    else as convert_legacy_bag opens it.
+    split into several files, or a Foxy bag) is opened as a whole. Without
+    usable metadata (left by a crash or a power cut, or naming a .db3 that
+    was converted to MCAP and deleted), each .mcap file in it is opened, else
+    each .db3 file.
     """
     path = Path(path)
     if not path.exists():
         raise GnssDriftError(f'{path} does not exist')
+    if path.is_file():
+        return [(str(path), _storage_id(path))]
     metadata = path / 'metadata.yaml'
-    if path.is_dir() and metadata.is_file():
+    if metadata.is_file():
         try:
             info = yaml.safe_load(metadata.read_text())['rosbag2_bagfile_information']
             files = info.get('relative_file_paths') or []
             if files and all((path / f).is_file() for f in files):
-                return str(path), info['storage_identifier']
+                return [(str(path), info['storage_identifier'])]
         except (yaml.YAMLError, KeyError, TypeError):
             pass
-    try:
-        return resolve_input(path)
-    except ValueError as e:
-        raise GnssDriftError(str(e)) from e
+    files = sorted(path.glob('*.mcap')) or sorted(path.glob('*.db3'))
+    if not files:
+        raise GnssDriftError(f'{path} has no usable metadata.yaml and no .mcap or .db3 file')
+    return [(str(f), _storage_id(f)) for f in files]
 
 
 def _open(uri, storage_id):
     reader = rosbag2_py.SequentialReader()
-    reader.open(rosbag2_py.StorageOptions(uri=uri, storage_id=storage_id),
-                rosbag2_py.ConverterOptions('cdr', 'cdr'))
+    try:
+        reader.open(rosbag2_py.StorageOptions(uri=uri, storage_id=storage_id),
+                    rosbag2_py.ConverterOptions('cdr', 'cdr'))
+    except RuntimeError as e:
+        raise GnssDriftError(f'cannot open {uri} ({storage_id}): {e}') from e
     return reader
 
 
@@ -276,29 +289,35 @@ def _read(bags, config, motion_topic, motion_type):
     """
     fixes, motion = [], []
     for uri, storage_id in bags:
-        reader = _open(uri, storage_id)
-        reader.set_filter(rosbag2_py.StorageFilter(topics=[config.fix_topic, motion_topic]))
-        while reader.has_next():
-            topic, data, t = reader.read_next()
-            if topic == config.fix_topic:
-                m = deserialize_message(data, NavSatFix)
-                fixes.append(Fix(t, m.status.status, m.latitude, m.longitude, m.altitude,
-                                 *_reported_sigma(m)))
-            elif topic == config.odom_topic:
-                twist = deserialize_message(data, motion_type).twist.twist
-                motion.append((t, twist.linear.x, twist.linear.y, twist.angular.z))
-            else:
-                m = deserialize_message(data, motion_type)
-                velocity = len(m.velocity) == len(m.name)
-                motion.append((t, {
-                    name: (m.position[i] if i < len(m.position) else math.nan,
-                           m.velocity[i] if velocity else math.nan)
-                    for i, name in enumerate(m.name) if 'wheel' in name}))
+        try:
+            _read_bag(_open(uri, storage_id), config, motion_topic, motion_type, fixes, motion)
+        except RuntimeError as e:
+            raise GnssDriftError(f'cannot read {uri}: {e}') from e
     # One message per recording time: a file given twice counts once.
     fixes.sort(key=lambda f: f.t)
     motion.sort(key=lambda m: m[0])
     return ([f for i, f in enumerate(fixes) if i == 0 or f.t != fixes[i - 1].t],
             [m for i, m in enumerate(motion) if i == 0 or m[0] != motion[i - 1][0]])
+
+
+def _read_bag(reader, config, motion_topic, motion_type, fixes, motion):
+    reader.set_filter(rosbag2_py.StorageFilter(topics=[config.fix_topic, motion_topic]))
+    while reader.has_next():
+        topic, data, t = reader.read_next()
+        if topic == config.fix_topic:
+            m = deserialize_message(data, NavSatFix)
+            fixes.append(Fix(t, m.status.status, m.latitude, m.longitude, m.altitude,
+                             *_reported_sigma(m)))
+        elif topic == config.odom_topic:
+            twist = deserialize_message(data, motion_type).twist.twist
+            motion.append((t, twist.linear.x, twist.linear.y, twist.angular.z))
+        else:
+            m = deserialize_message(data, motion_type)
+            velocity = len(m.velocity) == len(m.name)
+            motion.append((t, {
+                name: (m.position[i] if i < len(m.position) else math.nan,
+                       m.velocity[i] if velocity else math.nan)
+                for i, name in enumerate(m.name) if 'wheel' in name}))
 
 
 def _odometry_still(motion, config):
@@ -436,7 +455,7 @@ def _median(values):
 def analyse(paths, config):
     """Read the bags at paths and analyse their standstills."""
     paths = [str(p) for p in paths]
-    bags = [bag_inputs(p) for p in paths]
+    bags = [b for p in paths for b in bag_inputs(p)]
     types = _topic_types(bags)
 
     def check(topic, expected):
@@ -447,25 +466,32 @@ def analyse(paths, config):
     if not check(config.fix_topic, NAVSATFIX):
         raise GnssDriftError(
             f'no {config.fix_topic} in {", ".join(paths)}; topics: {", ".join(sorted(types))}')
-    if check(config.odom_topic, ODOMETRY):
-        source_topic, motion_source = config.odom_topic, config.odom_topic
-    elif check(config.joint_states_topic, JOINT_STATE):
-        source_topic = config.joint_states_topic
-        motion_source = f'{config.joint_states_topic} (wheel speeds)'
-    else:
+    candidates = ((config.odom_topic, ODOMETRY), (config.joint_states_topic, JOINT_STATE))
+    sources = [topic for topic, expected in candidates if check(topic, expected)]
+    if not sources:
         raise GnssDriftError(
             f'no {config.odom_topic} ({ODOMETRY}) and no {config.joint_states_topic} '
             f'({JOINT_STATE}) in {", ".join(paths)}: cannot tell when the robot stands '
             f'(--odom-topic, --joint-states-topic); topics: {", ".join(sorted(types))}')
 
-    fixes, motion = _read(bags, config, source_topic, get_message(types[source_topic]))
-    if source_topic == config.odom_topic:
-        times, still = _odometry_still(motion, config)
+    # Odometry first; the wheel speeds if the bag has no odometry, or no
+    # usable one (controllers never active, a NaN twist).
+    unusable = []
+    for topic in sources:
+        fixes, motion = _read(bags, config, topic, get_message(types[topic]))
+        if topic == config.odom_topic:
+            times, still = _odometry_still(motion, config)
+            problem = f'{topic} has no message with a finite twist'
+        else:
+            times, still = _wheels_still(motion, config)
+            problem = f'{topic} has no wheel joints with a speed or position'
+        if len(times):
+            break
+        unusable.append(problem)
     else:
-        times, still = _wheels_still(motion, config)
-        if not len(times):
-            raise GnssDriftError(
-                f'{config.joint_states_topic} has no wheel joints with a speed or position')
+        raise GnssDriftError(f'{"; ".join(unusable)}: cannot tell when the robot stands')
+    motion_source = topic if topic == config.odom_topic else \
+        f'{topic} (wheel speeds{"".join("; " + u for u in unusable)})'
     if not fixes:
         raise GnssDriftError(f'{config.fix_topic} has no messages')
     start_ns = min(fixes[0].t, *(times[:1]))
@@ -501,16 +527,27 @@ def _interval(f, name, unit, digits):
 
 
 def _fit_line(f):
-    tau = _interval(f, 'tau', 's', 0) if f.tau_separable else \
-        f'>= {f.interval("tau")[0]:.0f} s (at the bound: a random walk to the data)'
+    runs = f'{f.fixes} fixes in {f.runs} run(s), longest {f.longest:.0f} s'
+    if not f.drift_detected:
+        return (f'no drift detectable (2 x log-likelihood gain over white noise '
+                f'{f.drift_likelihood_ratio:.1f} < {DRIFT_LIKELIHOOD_RATIO:g}): white '
+                f'{f.white_sigma:.2f} m; {runs}\n'
+                f'        white errors, or a drift slower than the runs (it looks like '
+                f'bias); sigma and tau not determined')
+    if 'tau' in f.at_bound:
+        tau = f'>= {f.interval("tau")[0]:.0f} s (at the bound: a random walk to the data)'
+    elif 'tau_low' in f.at_bound:
+        tau = (f'<= {f.interval("tau")[1]:.1f} s (at the lower bound: faster than the '
+               f'fixes, hard to tell from the jitter)')
+    else:
+        tau = _interval(f, 'tau', 's', 0)
     jitter = _interval(f, 'jitter', 'm', 2) if 'jitter' not in f.at_bound else \
         f'{f.jitter:.2f} m (at the bound)'
     line = (f'drift {_interval(f, "sigma", "m", 2)}, tau {tau}, jitter {jitter}; '
-            f'total {f.total:.2f} m; sigma^2/tau {f.diffusion:.4f} m^2/s; '
-            f'{f.fixes} fixes in {f.runs} run(s), longest {f.longest:.0f} s')
+            f'total {f.total:.2f} m; sigma^2/tau {f.diffusion:.4f} m^2/s; {runs}')
     if f.runs_short:
-        line += (f'\n        runs < {SHORT_RUN_TAUS:.0f} tau: tau is biased low and poorly '
-                 f'determined, and so is sigma (only sigma^2/tau holds)')
+        line += (f'\n        runs < {SHORT_RUN_TAUS:.0f} tau: tau and sigma are poorly '
+                 f'determined (only sigma^2/tau holds)')
     return line
 
 
@@ -573,6 +610,10 @@ def format_report(analysis, relay):
                   f'tau {relay.tau:g} s, jitter {relay.sigma_jitter:g} m per axis; total '
                   f'{relay.total:.2f} m']
     for k, f in analysis.pooled.items():
+        if not f.drift_detected:
+            lines.append(f'    {LABELS[k]} vs relay: no drift detectable, white '
+                         f'x{f.white_sigma / relay.total:.2f} of the relay\'s total')
+            continue
         lines.append(f'    {LABELS[k]} vs relay: drift {_ratio(f, "sigma", relay.sigma_drift)}, '
                      f'tau {_ratio(f, "tau", relay.tau)}, '
                      f'jitter {_ratio(f, "jitter", relay.sigma_jitter)}, '
@@ -584,9 +625,10 @@ def format_report(analysis, relay):
         '- The bias (the error constant over a standstill) is not observable: the true',
         '  position is unknown. Errors that vary slower than the standstills last look',
         '  like bias and are missing from sigma: the receiver\'s error can be larger.',
-        f'- tau from standstills shorter than about {SHORT_RUN_TAUS:.0f} tau is biased low and',
-        '  poorly determined; std and max about the standstill mean understate the',
-        '  error for the same reason. Long standstills weigh more in the pooled fit.',
+        f'- tau from standstills shorter than about {SHORT_RUN_TAUS:.0f} tau is poorly determined',
+        '  (from a single one, biased low); std and max about the standstill mean',
+        '  understate the error for the same reason. Long standstills weigh more in',
+        '  the pooled fit.',
         '- The receiver may filter or hold its position while standing; driving can',
         '  look different.',
     ]

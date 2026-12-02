@@ -15,7 +15,7 @@ from pilsbot_log_tools.gauss_markov import SHORT_RUN_TAUS
 
 
 def runs(seed, sigma, tau, jitter, count, length, keep=1.0):
-    """count standstills of length [s] at 1 Hz, each with its own unknown offset."""
+    """Return count standstills of length [s] at 1 Hz, each with its own unknown offset."""
     rng = np.random.default_rng(seed)
     out = []
     for _ in range(count):
@@ -138,16 +138,18 @@ def test_white_noise_shows_no_drift(seed, length):
 
 def test_a_drift_faster_than_the_fixes_puts_tau_at_its_lower_bound():
     # Errors correlated only from one fix to the next (moving average): a GM
-    # drift cannot be faster than half a step, so tau sits at that bound. Its
-    # interval is closed above, and the runs are long enough for it.
+    # drift cannot be faster than half a step, so tau sits at that bound. The
+    # correlation is clear, so it is a drift, not white noise; tau's interval
+    # is closed above, and the runs are long enough for it.
     rng = np.random.default_rng(14)
-    noise = rng.normal(0.0, 1.0, (6001, 2))
+    noise = rng.normal(0.0, 1.0, (3001, 2))
     values = noise[1:] + 0.12 * noise[:-1]
-    result = fit([Series(np.arange(6000.0), values)])
+    result = fit([Series(np.arange(3000.0), values)])
     assert 'tau_low' in result.at_bound
+    assert result.tau == pytest.approx(0.5)
     assert result.drift_detected
     low, high = result.interval('tau')
-    assert low == 0.0 and result.tau <= high < 10.0
+    assert low == 0.0 and result.tau < high < 2.0
     assert not result.runs_short
 
 
