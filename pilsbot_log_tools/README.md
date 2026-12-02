@@ -22,11 +22,16 @@ ros2 run pilsbot_log_tools gnss_drift <bag> [<bag> ...] [--csv deviations.csv]
 
 - `<bag>`: a bag directory, or a `.mcap` / `.db3` file. A recording split
   into several files (`recording.yaml` splits every 300 s) is read as one,
-  from its directory; several bags or files on the command line are read
-  together, sorted by recording time.
+  from its directory, also when a crash or power cut left it without
+  `metadata.yaml` (then every `.mcap` file in it is read, else every
+  `.db3`); several bags or files on the command line are read together,
+  sorted by recording time. A file rosbag2 cannot open or read is an error
+  naming the file. A truncated last MCAP file is read up to where it ends.
 - `--fix-topic /fix`, `--odom-topic /odom`: the topics. Without odometry,
-  the wheel joints in `--joint-states-topic /joint_states` (their velocity,
-  else the change of their position) tell the standstills. Without either,
+  or with odometry that has no finite twist (controllers configured but
+  never active, ADR 0007), the wheel joints in `--joint-states-topic
+  /joint_states` (their velocity, else the change of their position) tell
+  the standstills; the report's motion source says which. Without either,
   the tool stops with an error.
 - `--min-standstill 60`: shortest standstill [s] after `--trim 2` s are cut
   from both ends (the receiver settling after the stop).
@@ -60,8 +65,7 @@ Reading a WAL-mode sqlite3 bag (as the Kohlfahrt bags are) creates `-wal`
 and `-shm` files next to the `.db3`, and sqlite may checkpoint the `.db3`
 itself: run on a copy if the original must stay byte-identical. Bags that
 were converted to MCAP later but kept a `metadata.yaml` naming a deleted
-`.db3` are opened from their `.mcap` file (pass each file if there are
-several).
+`.db3` are read from their `.mcap` files.
 
 `pilsbot_gnss_receiver`'s `u-blox.yaml` sets no `epe_quality*` before
 pilsbot/pilsbot_gnss_receiver#2, so `nmea_navsat_driver`'s defaults apply: the reported sigma is HDOP x 4 m for
@@ -82,7 +86,10 @@ Per standstill:
   moving mean);
 - the reported sigma (median HDOP x epe) per status;
 - a Gauss-Markov fit per status: drift sigma, tau, jitter with 68 %
-  intervals, the total sigma, and sigma^2/tau.
+  intervals, the total sigma, and sigma^2/tau. If the drift fits no
+  better than white noise alone (2 x log-likelihood gain below 10), the
+  line says "no drift detectable" and gives the white sigma instead: the
+  errors are white, or their drift is slower than the runs.
 
 Over all standstills: the fit pooled per status (plain and SBAS apart; each
 run of one status has its own mean, and long runs weigh more), the median
@@ -107,14 +114,17 @@ not fitted.
   look like bias and are missing from sigma: the receiver's total error
   can be larger than the fit says. Comparing with a surveyed point would
   show the bias; standstills do not.
-- **tau needs standstills of several tau.** From shorter ones the estimate
-  is biased low, and sigma with it; only sigma^2/tau (how fast the error
-  wanders) is well determined. In the tests (true tau 120 s, 40 standstills
-  of 120 s each) the median estimate is below 0.85 tau and some fits cannot
-  tell the drift from a random walk; with standstills of 20 tau the median
-  is within 15 %. The report flags fits whose longest run is shorter than
-  5 times the upper end of tau's interval, and shows an open interval when
-  tau runs to its bound.
+- **tau needs standstills of several tau.** From shorter ones tau is poorly
+  determined, and sigma with it; only sigma^2/tau (how fast the error
+  wanders) is well determined. Fitted one at a time, short standstills
+  give a tau biased low: in the tests (true tau 120 s, 40 standstills of
+  120 s, each fitted alone) the median estimate is below 0.85 tau and some
+  fits cannot tell the drift from a random walk; with standstills of 20 tau
+  the median is within 15 %. Pooled, short standstills scatter both ways:
+  6 pooled fits of 60 standstills of 120 s each (true tau 200 s) gave 93 to
+  1728 s, median 177 s. The report flags fits whose longest run is shorter
+  than 5 times the upper end of tau's interval, and shows an open interval
+  when tau runs to its bound.
 - **std and max about a standstill's mean understate the error** for the
   same reason: the mean absorbs the slow part of the drift.
 - **Standing is not driving.** The M8's navigation filter may smooth or
