@@ -1,0 +1,367 @@
+# gnss_drift on synthetic bags written here: drives and standstills, a
+# known Gauss-Markov error plus jitter on /fix, plain and SBAS fixes,
+# invalid fixes and a gap. No real bag is read.
+import csv
+from dataclasses import dataclass
+import math
+
+from builtin_interfaces.msg import Time
+from nav_msgs.msg import Odometry
+import numpy as np
+import pytest
+from rclpy.serialization import serialize_message
+import rosbag2_py
+from sensor_msgs.msg import JointState
+from sensor_msgs.msg import NavSatFix
+from sensor_msgs.msg import NavSatStatus
+from synthetic_gnss import gauss_markov
+
+from pilsbot_log_tools import gnss_drift
+from pilsbot_log_tools.gnss_drift import analyse
+from pilsbot_log_tools.gnss_drift import Config
+from pilsbot_log_tools.gnss_drift import GnssDriftError
+from pilsbot_log_tools.gnss_drift import main
+from pilsbot_log_tools.gnss_drift import RELAY_FALLBACK
+from pilsbot_log_tools.gnss_drift import relay_model
+
+S = 10**9
+START_NS = 1_700_000_000 * S
+LAT0, LON0, ALT0 = 53.0758, 8.8072, 10.0
+SIGMA, TAU, JITTER = 2.1, 30.0, 0.3
+SPEED = 1.0                     # m/s east while driving
+WHEEL_RADIUS = 0.08
+REPORTED = {NavSatStatus.STATUS_FIX: 1.5 * 2.1, NavSatStatus.STATUS_SBAS_FIX: 1.5 * 0.1}
+
+
+@dataclass
+class Segment:
+    kind: str                   # 'drive' or 'stand'
+    seconds: int
+    status: int = NavSatStatus.STATUS_FIX
+
+
+# Standstills at [30, 730) plain and [760, 1660) SBAS; [1680, 1720) is too short.
+TIMELINE = [
+    Segment('drive', 30), Segment('stand', 700), Segment('drive', 30),
+    Segment('stand', 900, NavSatStatus.STATUS_SBAS_FIX), Segment('drive', 20),
+    Segment('stand', 40), Segment('drive', 20)]
+NO_FIX_AT = (100, 200, 300)     # fix stamps t + 0.5 s
+NAN_AT = (400, 500)
+MISSING_AT = range(1000, 1005)  # no /fix message: a 6 s interval
+
+
+def metres_per_degree(lat_deg):
+    # WGS84, as the relay
+    a, e2 = 6378137.0, 6.69437999014e-3
+    lat = math.radians(lat_deg)
+    s = 1.0 - e2 * math.sin(lat) ** 2
+    return (math.radians(1.0) * a * (1.0 - e2) / s ** 1.5,
+            math.radians(1.0) * a / math.sqrt(s) * math.cos(lat))
+
+
+def stamp(ns):
+    return Time(sec=ns // S, nanosec=ns % S)
+
+
+def write_bag(uri, timeline=TIMELINE, storage_id='mcap', motion='odom', seed=11,
+              odom_frame='odom', uptime_stamps=False, max_bagfile_duration=0,
+              no_fix_at=NO_FIX_AT, nan_at=NAN_AT, missing_at=MISSING_AT, fix=True):
+    """
+    Write a bag; motion is 'odom', 'wheel_velocity', 'wheel_position' or None.
+
+    Odometry or wheel joints at 10 Hz from t = 0, fixes at 1 Hz from t = 0.5 s.
+    """
+    total = sum(s.seconds for s in timeline)
+    edges = np.cumsum([0] + [s.seconds for s in timeline])
+
+    def segment_at(t):
+        return timeline[int(np.searchsorted(edges, t, side='right')) - 1]
+
+    def east_at(t):
+        east = 0.0
+        for s, a, b in zip(timeline, edges[:-1], edges[1:]):
+            if s.kind == 'drive':
+                east += SPEED * max(0.0, min(t, b) - a)
+        return east
+
+    w = rosbag2_py.SequentialWriter()
+    w.open(rosbag2_py.StorageOptions(uri=str(uri), storage_id=storage_id,
+                                     max_bagfile_duration=max_bagfile_duration),
+           rosbag2_py.ConverterOptions('cdr', 'cdr'))
+    types = {'/fix': 'sensor_msgs/msg/NavSatFix', '/odom': 'nav_msgs/msg/Odometry',
+             '/joint_states': 'sensor_msgs/msg/JointState'}
+    for topic in (['/fix'] if fix else []) + (
+            ['/odom'] if motion == 'odom' else ['/joint_states'] if motion else []):
+        w.create_topic(rosbag2_py.TopicMetadata(
+            name=topic, type=types[topic], serialization_format='cdr'))
+
+    messages = []
+    wheel_angle = 0.0
+    for k in range(total * 10):
+        t = k / 10.0
+        ns = START_NS + k * S // 10
+        moving = segment_at(t).kind == 'drive'
+        if motion == 'odom':
+            odom = Odometry()
+            odom.header.stamp = stamp(4711 * S + k * S // 10) if uptime_stamps else stamp(ns)
+            odom.header.frame_id, odom.child_frame_id = odom_frame, 'base_footprint'
+            odom.twist.twist.linear.x = SPEED if moving else 1e-4
+            odom.twist.twist.angular.z = 0.05 if moving else 0.0
+            messages.append(('/odom', odom, ns))
+        elif motion:
+            rate = SPEED / WHEEL_RADIUS if moving else 0.0
+            js = JointState(name=['rear_wheel_left_joint', 'rear_wheel_right_joint',
+                                  'steering_axle_joint'])
+            js.header.stamp = stamp(ns)
+            js.position = [wheel_angle, wheel_angle, 0.0]
+            if motion == 'wheel_velocity':
+                js.velocity = [rate, rate, 0.0]
+            wheel_angle += rate * 0.1
+            messages.append(('/joint_states', js, ns))
+
+    rng = np.random.default_rng(seed)
+    fix_times = np.arange(total) + 0.5
+    errors = gauss_markov(rng, fix_times, SIGMA, TAU, JITTER, columns=3)
+    north_m, east_m = metres_per_degree(LAT0)
+    for i, t in enumerate(fix_times if fix else []):
+        second = int(t)
+        if second in missing_at:
+            continue
+        ns = START_NS + second * S + S // 2
+        f = NavSatFix()
+        f.header.stamp, f.header.frame_id = stamp(ns), 'gps'
+        f.status.status = segment_at(t).status
+        f.status.service = NavSatStatus.SERVICE_GPS
+        e, n, u = errors[i]
+        f.latitude = LAT0 + n / north_m
+        f.longitude = LON0 + (east_at(t) + e) / east_m
+        f.altitude = ALT0 + 2.0 * u
+        if second in no_fix_at:
+            f.status.status = NavSatStatus.STATUS_NO_FIX
+        if second in nan_at:
+            f.latitude = f.longitude = math.nan
+        reported = REPORTED[segment_at(t).status] ** 2
+        f.position_covariance = [reported, 0.0, 0.0, 0.0, reported, 0.0, 0.0, 0.0, 4 * reported]
+        f.position_covariance_type = NavSatFix.COVARIANCE_TYPE_APPROXIMATED
+        messages.append(('/fix', f, ns))
+
+    for topic, msg, ns in sorted(messages, key=lambda m: m[2]):
+        w.write(topic, serialize_message(msg), ns)
+    w.close()
+    return uri
+
+
+@pytest.fixture(scope='module')
+def bags(tmp_path_factory):
+    return tmp_path_factory.mktemp('bags')
+
+
+@pytest.fixture(scope='module')
+def bag(bags):
+    return write_bag(bags / 'drive_and_stand')
+
+
+@pytest.fixture(scope='module')
+def analysis(bag):
+    return analyse([bag], Config())
+
+
+# Standstills
+
+
+def test_finds_the_standstills_trimmed_at_both_ends(analysis):
+    # Odometry still from 30.0 to 729.9 s; 2 s trimmed at each end.
+    first, second = analysis.standstills
+    assert first.start == pytest.approx(32.0)
+    assert first.duration == pytest.approx(695.9)
+    assert second.start == pytest.approx(762.0)
+    assert second.duration == pytest.approx(895.9)
+    assert analysis.motion_source == '/odom'
+
+
+def test_a_standstill_shorter_than_min_standstill_is_ignored(bag):
+    result = analyse([bag], Config(min_standstill=30.0))
+    assert [round(s.start) for s in result.standstills] == [32, 762, 1682]
+
+
+def test_counts_plain_sbas_and_skipped_fixes(analysis):
+    first, second = analysis.standstills
+    # Fixes at 32.5 ... 727.5 s: 696, of them 3 without a fix and 2 NaN.
+    assert first.counts == {'plain': 691, 'sbas': 0, 'gbas': 0, 'no_fix': 3, 'nan': 2}
+    # 762.5 ... 1657.5 s: 896, of them 5 missing.
+    assert second.counts == {'plain': 0, 'sbas': 891, 'gbas': 0, 'no_fix': 0, 'nan': 0}
+    assert analysis.skipped == {'no_fix': 3, 'nan': 2}
+
+
+def test_reports_gaps_between_fixes(analysis):
+    first, second = analysis.standstills
+    assert (first.gaps, second.gaps) == (0, 1)
+    assert second.longest_gap == pytest.approx(6.0)
+
+
+def test_per_axis_statistics_are_about_the_standstills_mean(analysis):
+    first = analysis.standstills[0]
+    for axis in ('east', 'north', 'up'):
+        stats = first.axes[axis]
+        assert 0.0 < stats.std < stats.max
+        assert 0.0 < stats.drift <= 2.0 * stats.max
+    # up was written with twice the error
+    assert first.axes['up'].std > first.axes['east'].std
+
+
+def test_reported_sigma_per_class(analysis):
+    first, second = analysis.standstills
+    assert first.reported['plain'] == pytest.approx((3.15, 3.15))
+    assert second.reported['sbas'] == pytest.approx((0.15, 0.15))
+
+
+# The fit
+
+
+@pytest.mark.parametrize('status', ['plain', 'sbas'])
+def test_recovers_sigma_and_tau_pooled_per_class(analysis, status):
+    pooled = analysis.pooled[status]
+    assert abs(math.log(pooled.sigma / SIGMA)) <= 2.0 * pooled.se['sigma']
+    assert abs(math.log(pooled.tau / TAU)) <= 2.0 * pooled.se['tau']
+    assert pooled.sigma == pytest.approx(SIGMA, rel=0.35)
+    assert 'gbas' not in analysis.pooled
+
+
+def test_each_standstill_gets_its_own_fit(analysis):
+    first, second = analysis.standstills
+    assert set(first.fits) == {'plain'}
+    assert set(second.fits) == {'sbas'}
+    assert first.fits['plain'].fixes == 691
+
+
+def test_short_runs_of_a_status_are_left_out_of_the_fits(bags):
+    # 20 SBAS fixes inside a plain standstill: counted, not fitted.
+    timeline = [Segment('drive', 10), Segment('stand', 60),
+                Segment('stand', 20, NavSatStatus.STATUS_SBAS_FIX), Segment('stand', 70),
+                Segment('drive', 10)]
+    uri = write_bag(bags / 'flicker', timeline, no_fix_at=(), nan_at=(), missing_at=())
+    [standstill] = analyse([uri], Config()).standstills
+    assert standstill.counts['sbas'] == 20
+    assert set(standstill.fits) == {'plain'}
+    assert standstill.fits['plain'].runs == 2
+
+
+# Inputs
+
+
+def test_reads_a_foxy_sqlite3_bag_directly(bags):
+    # Foxy: odometry in odom_raw, stamped with the uptime; the recording time counts.
+    timeline = [Segment('drive', 10), Segment('stand', 120), Segment('drive', 10)]
+    uri = write_bag(bags / 'foxy', timeline, storage_id='sqlite3', odom_frame='odom_raw',
+                    uptime_stamps=True, no_fix_at=(), nan_at=(), missing_at=())
+    [standstill] = analyse([uri], Config()).standstills
+    assert standstill.start == pytest.approx(12.0)
+    assert standstill.counts['plain'] == 116
+
+
+def test_reads_a_bag_split_into_several_mcap_files(bags):
+    uri = write_bag(bags / 'split', max_bagfile_duration=300)
+    assert len(list(uri.glob('*.mcap'))) > 1
+    result = analyse([uri], Config())
+    assert [round(s.start) for s in result.standstills] == [32, 762]
+    assert result.standstills[1].counts['sbas'] == 891
+
+
+@pytest.mark.parametrize('motion', ['wheel_velocity', 'wheel_position'])
+def test_without_odom_the_wheel_speeds_tell_the_standstills(bags, motion):
+    timeline = [Segment('drive', 10), Segment('stand', 120), Segment('drive', 10)]
+    uri = write_bag(bags / motion, timeline, motion=motion,
+                    no_fix_at=(), nan_at=(), missing_at=())
+    result = analyse([uri], Config())
+    assert result.motion_source == '/joint_states (wheel speeds)'
+    [standstill] = result.standstills
+    assert standstill.start == pytest.approx(12.0, abs=0.15)
+
+
+def test_without_odom_and_wheel_speeds_is_a_clear_error(bags, capsys):
+    uri = write_bag(bags / 'fix_only', motion=None)
+    with pytest.raises(GnssDriftError, match='/odom.*/joint_states'):
+        analyse([uri], Config())
+    assert main([str(uri)]) == 1
+    assert '/odom' in capsys.readouterr().err
+
+
+def test_without_fix_is_a_clear_error(bags):
+    uri = write_bag(bags / 'odom_only', fix=False)
+    with pytest.raises(GnssDriftError, match='/fix'):
+        analyse([uri], Config())
+
+
+# Command line
+
+
+def test_prints_the_report_with_the_relay_comparison(bag, tmp_path, capsys):
+    script = tmp_path / 'relay.py'
+    script.write_text('GNSS_SIGMA_DRIFT = 1.5\nGNSS_TAU = 60.0\nGNSS_SIGMA_JITTER = 0.2\n')
+    assert main([str(bag), '--relay-script', str(script)]) == 0
+    out = capsys.readouterr().out
+    assert 'standstills: 2' in out
+    assert 'not observable' in out
+    assert 'biased low' in out
+    relay = [line for line in out.splitlines() if line.startswith('relay model')]
+    assert relay and 'drift 1.5 m' in relay[0] and 'tau 60 s' in relay[0] \
+        and 'jitter 0.2 m' in relay[0] and str(script) in relay[0]
+    assert any(line.strip().startswith('plain vs relay') for line in out.splitlines())
+    assert any(line.strip().startswith('SBAS vs relay') for line in out.splitlines())
+
+
+def test_no_standstill_long_enough_is_reported_with_exit_code_0(bag, capsys):
+    assert main([str(bag), '--min-standstill', '1000']) == 0
+    out = capsys.readouterr().out
+    assert 'no standstill of at least 1000 s' in out
+
+
+def test_csv_holds_the_deviations_of_every_valid_fix(bag, tmp_path, analysis):
+    path = tmp_path / 'deviations.csv'
+    assert main([str(bag), '--csv', str(path)]) == 0
+    with path.open() as f:
+        rows = list(csv.DictReader(f))
+    assert list(rows[0]) == ['standstill', 't', 'status', 'east', 'north', 'up',
+                             'reported_sigma_east', 'reported_sigma_north']
+    assert len(rows) == 691 + 891
+    first = [float(r['east']) for r in rows if r['standstill'] == '1']
+    assert np.mean(first) == pytest.approx(0.0, abs=1e-6)
+    assert {r['status'] for r in rows} == {'plain', 'sbas'}
+
+
+# The relay's model
+
+
+def test_relay_model_reads_the_constants_from_a_script(tmp_path):
+    script = tmp_path / 'relay.py'
+    script.write_text('import math\nGNSS_SIGMA_DRIFT = 1.5  # m\nGNSS_TAU = 60.0\n'
+                      'GNSS_SIGMA_JITTER = 0.2\nOTHER = math.pi\n')
+    model = relay_model(script)
+    assert (model.sigma_drift, model.tau, model.sigma_jitter) == (1.5, 60.0, 0.2)
+    assert model.source == str(script)
+
+
+def test_relay_model_without_the_constants_is_an_error(tmp_path):
+    script = tmp_path / 'relay.py'
+    script.write_text('GNSS_TAU = 60.0\n')
+    with pytest.raises(GnssDriftError, match='GNSS_SIGMA_DRIFT'):
+        relay_model(script)
+
+
+def test_built_in_relay_model_matches_the_installed_relay():
+    # Keeps the fallback copy in step with pilsbot_simulation.
+    try:
+        installed = relay_model()
+    except GnssDriftError:
+        pytest.fail('the installed relay has no readable constants')
+    if installed.source == RELAY_FALLBACK.source:
+        pytest.skip('pilsbot_simulation is not installed')
+    assert (installed.sigma_drift, installed.tau, installed.sigma_jitter) == (
+        RELAY_FALLBACK.sigma_drift, RELAY_FALLBACK.tau, RELAY_FALLBACK.sigma_jitter)
+
+
+def test_relay_model_falls_back_without_pilsbot_simulation(monkeypatch):
+    def missing(name):
+        raise gnss_drift.PackageNotFoundError(name)
+    monkeypatch.setattr(gnss_drift, 'get_package_prefix', missing)
+    assert relay_model() == RELAY_FALLBACK
