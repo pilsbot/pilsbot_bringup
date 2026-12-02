@@ -3,7 +3,7 @@
 <package format="3">
   <name>pilsbot_log_tools</name>
   <version>0.1.0</version>
-  <description>Tools for Pilsbot logs, such as converting Foxy-era (Kohlfahrt) bags to the Humble frames and topics.</description>
+  <description>Tools for Pilsbot logs, such as converting Foxy-era (Kohlfahrt) bags to the Humble frames and topics and measuring the GNSS receiver's drift from standstills.</description>
   <maintainer email="info@pilsbot.de">ros</maintainer>
   <license>TODO: License declaration</license>
 
@@ -24,6 +24,10 @@
   <exec_depend>pilsbot_driver_msgs</exec_depend>
   <exec_depend>pilsbot_description</exec_depend>
   <exec_depend>xacro</exec_depend>
+  <!-- gnss_drift -->
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

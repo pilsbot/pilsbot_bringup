@@ -65,11 +65,12 @@ def stamp(ns):
 
 def write_bag(uri, timeline=TIMELINE, storage_id='mcap', motion='odom', seed=11,
               odom_frame='odom', uptime_stamps=False, max_bagfile_duration=0,
-              no_fix_at=NO_FIX_AT, nan_at=NAN_AT, missing_at=MISSING_AT, fix=True):
+              no_fix_at=NO_FIX_AT, nan_at=NAN_AT, missing_at=MISSING_AT, fix=True,
+              motion_hz=2):
     """
     Write a bag; motion is 'odom', 'wheel_velocity', 'wheel_position' or None.
 
-    Odometry or wheel joints at 10 Hz from t = 0, fixes at 1 Hz from t = 0.5 s.
+    Odometry or wheel joints at motion_hz from t = 0, fixes at 1 Hz from t = 0.5 s.
     """
     total = sum(s.seconds for s in timeline)
     edges = np.cumsum([0] + [s.seconds for s in timeline])
@@ -97,13 +98,14 @@ def write_bag(uri, timeline=TIMELINE, storage_id='mcap', motion='odom', seed=11,
 
     messages = []
     wheel_angle = 0.0
-    for k in range(total * 10):
-        t = k / 10.0
-        ns = START_NS + k * S // 10
+    for k in range(total * motion_hz):
+        t = k / motion_hz
+        ns = START_NS + k * S // motion_hz
         moving = segment_at(t).kind == 'drive'
         if motion == 'odom':
             odom = Odometry()
-            odom.header.stamp = stamp(4711 * S + k * S // 10) if uptime_stamps else stamp(ns)
+            odom.header.stamp = stamp(4711 * S + k * S // motion_hz) if uptime_stamps \
+                else stamp(ns)
             odom.header.frame_id, odom.child_frame_id = odom_frame, 'base_footprint'
             odom.twist.twist.linear.x = SPEED if moving else 1e-4
             odom.twist.twist.angular.z = 0.05 if moving else 0.0
@@ -116,7 +118,7 @@ def write_bag(uri, timeline=TIMELINE, storage_id='mcap', motion='odom', seed=11,
             js.position = [wheel_angle, wheel_angle, 0.0]
             if motion == 'wheel_velocity':
                 js.velocity = [rate, rate, 0.0]
-            wheel_angle += rate * 0.1
+            wheel_angle += rate / motion_hz
             messages.append(('/joint_states', js, ns))
 
     rng = np.random.default_rng(seed)
@@ -170,12 +172,12 @@ def analysis(bag):
 
 
 def test_finds_the_standstills_trimmed_at_both_ends(analysis):
-    # Odometry still from 30.0 to 729.9 s; 2 s trimmed at each end.
+    # Odometry (2 Hz) still from 30.0 to 729.5 s; 2 s trimmed at each end.
     first, second = analysis.standstills
     assert first.start == pytest.approx(32.0)
-    assert first.duration == pytest.approx(695.9)
+    assert first.duration == pytest.approx(695.5)
     assert second.start == pytest.approx(762.0)
-    assert second.duration == pytest.approx(895.9)
+    assert second.duration == pytest.approx(895.5)
     assert analysis.motion_source == '/odom'
 
 
@@ -267,10 +269,17 @@ def test_reads_a_bag_split_into_several_mcap_files(bags):
     assert result.standstills[1].counts['sbas'] == 891
 
 
+def test_a_bag_given_twice_counts_once(bags):
+    timeline = [Segment('drive', 10), Segment('stand', 120), Segment('drive', 10)]
+    uri = write_bag(bags / 'twice', timeline, no_fix_at=(), nan_at=(), missing_at=())
+    [standstill] = analyse([uri, uri], Config()).standstills
+    assert standstill.counts['plain'] == 116
+
+
 @pytest.mark.parametrize('motion', ['wheel_velocity', 'wheel_position'])
 def test_without_odom_the_wheel_speeds_tell_the_standstills(bags, motion):
     timeline = [Segment('drive', 10), Segment('stand', 120), Segment('drive', 10)]
-    uri = write_bag(bags / motion, timeline, motion=motion,
+    uri = write_bag(bags / motion, timeline, motion=motion, motion_hz=10,
                     no_fix_at=(), nan_at=(), missing_at=())
     result = analyse([uri], Config())
     assert result.motion_source == '/joint_states (wheel speeds)'
